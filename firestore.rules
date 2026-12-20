@@ -1,0 +1,333 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model (EXPY Flutter App)
+// ===============================================================
+//
+// All application data is strictly scoped under `users/{userId}` and
+// accessible only to the authenticated owner (`request.auth.uid == userId`).
+//
+// Collection: users
+// Document ID: {userId} (Firebase Auth UID)
+// Access: owner read, create, update; no client delete
+// Fields:
+//   - fullName: string (required, 1..120 chars)
+//   - email: string (required, valid email format, 1..200 chars, immutable on update)
+//   - profileImageUrl: string | null (optional, HTTPS URL, <= 1000 chars if string)
+//   - openingBalance: number (required, >= 0 and <= 1000000000)
+//   - createdAt: timestamp (required, immutable on update)
+//
+// Collection: users/{userId}/categories
+// Document ID: {categoryId} (1..80 chars; e.g., `default_food` or `cat_<uuid>`)
+// Access: owner read, create, update, delete
+// Fields:
+//   - name: string (required, 1..60 chars)
+//   - icon: string (required, 1..40 chars)
+//   - isDefault: bool (required, immutable on update)
+//   - isArchived: bool (required)
+//   - createdAt: timestamp (required, immutable on update)
+//
+// Collection: users/{userId}/transactions
+// Document ID: {transactionId} (must equal `paymentReference`, 1..64 chars)
+// Access: owner read, create, update; no client delete (preserves financial history)
+// Fields:
+//   - type: string (required, 'expense' | 'income', immutable on update)
+//   - amount: number (required, > 0 and <= 100000, immutable on update)
+//   - categoryId: string (required, 1..80 chars, immutable on update)
+//   - merchantName: string (required, 1..120 chars, immutable on update)
+//   - upiId: string (required, valid VPA format, 1..256 chars, immutable on update)
+//   - note: string | null (optional, <= 300 chars if string, immutable on update)
+//   - status: string (required, 'pending' | 'successful' | 'failed';
+//             clients may ONLY write 'pending' or 'failed' and may NOT modify
+//             a transaction once settled as 'successful')
+//   - paymentReference: string (required, == transactionId, 1..64 chars,
+//             [a-zA-Z0-9._-], immutable on update)
+//   - upiAppName: string | null (optional, <= 80 chars if string, immutable on update)
+//   - verificationSource: string | null (optional, <= 80 chars if string;
+//             informational only for client writes — never grants 'successful')
+//   - clientCallbackStatus: string | null (optional, <= 120 chars if string;
+//             unverified raw callback status for audit/troubleshooting)
+//   - createdAt: timestamp (required, immutable on update)
+//   - updatedAt: timestamp (required, >= createdAt, and >= previous updatedAt on update)
+//
+// Collection: users/{userId}/income
+// Document ID: {incomeId} (1..80 chars; e.g., `inc_<uuid>`)
+// Access: owner read, create, update, delete
+// Fields:
+//   - title: string (required, 1..120 chars)
+//   - amount: number (required, > 0 and <= 100000000)
+//   - note: string | null (optional, <= 300 chars if string)
+//   - date: timestamp (required; historical dates allowed)
+//   - createdAt: timestamp (required, immutable on update)
+//
+// Trusted Backend / Admin SDK Note:
+// Authoritative payment verification and settlement (`status == 'successful'`)
+// MUST be executed by a trusted backend/Cloud Function using the Firebase Admin
+// SDK (which bypasses Security Rules) after verifying with a PSP/acquirer API
+// or signed webhook.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the path-scoped userId
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Ensure the document contains all required fields
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Ensure the document contains only explicitly allowed fields (no schema pollution)
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Ensure specified fields remain unchanged across an update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate a required non-empty string within [minLen, maxLen]
+    function isValidString(data, field, minLen, maxLen) {
+      return data[field] is string &&
+             data[field].size() >= minLen &&
+             data[field].size() <= maxLen;
+    }
+
+    // Validate an optional or nullable string bounded by maxLen
+    function isValidOptionalNullableString(data, field, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    // Validate email format
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() > 0 &&
+             email.size() <= 200 &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // Validate HTTPS URL format (used for Firebase Storage profile image URLs)
+    function isValidHttpsUrl(url) {
+      return url is string &&
+             url.size() > 0 &&
+             url.size() <= 1000 &&
+             url.matches("^https://.*");
+    }
+
+    // Validate UPI ID (VPA) format and length
+    function isValidUpiId(upiId) {
+      return upiId is string &&
+             upiId.size() >= 1 &&
+             upiId.size() <= 256 &&
+             upiId.matches("^[a-zA-Z0-9.\\-_]{2,256}@[a-zA-Z0-9]{2,64}$");
+    }
+
+    // Validate payment reference format and length (safe Firestore doc ID)
+    function isValidPaymentReference(ref) {
+      return ref is string &&
+             ref.size() >= 1 &&
+             ref.size() <= 64 &&
+             ref.matches("^[a-zA-Z0-9._\\-]{1,64}$");
+    }
+
+    // ===============================================================
+    // Domain Validators (called in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidUserProfile(data) {
+      let required = ['fullName', 'email', 'openingBalance', 'createdAt'];
+      let allowed = ['fullName', 'email', 'profileImageUrl', 'openingBalance', 'createdAt'];
+      return hasRequiredFields(data, required) &&
+             hasOnlyAllowedFields(data, allowed) &&
+             isValidString(data, 'fullName', 1, 120) &&
+             isValidEmail(data.email) &&
+             (!('profileImageUrl' in data) ||
+               data.profileImageUrl == null ||
+               isValidHttpsUrl(data.profileImageUrl)) &&
+             data.openingBalance is number &&
+             data.openingBalance >= 0 &&
+             data.openingBalance <= 1000000000 &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidCategory(data, categoryId) {
+      let required = ['name', 'icon', 'isDefault', 'isArchived', 'createdAt'];
+      let allowed = ['name', 'icon', 'isDefault', 'isArchived', 'createdAt'];
+      return categoryId.size() >= 1 &&
+             categoryId.size() <= 80 &&
+             hasRequiredFields(data, required) &&
+             hasOnlyAllowedFields(data, allowed) &&
+             isValidString(data, 'name', 1, 60) &&
+             isValidString(data, 'icon', 1, 40) &&
+             data.isDefault is bool &&
+             data.isArchived is bool &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidTransaction(data, transactionId) {
+      let required = [
+        'type',
+        'amount',
+        'categoryId',
+        'merchantName',
+        'upiId',
+        'status',
+        'paymentReference',
+        'createdAt',
+        'updatedAt'
+      ];
+      let allowed = [
+        'type',
+        'amount',
+        'categoryId',
+        'merchantName',
+        'upiId',
+        'note',
+        'status',
+        'paymentReference',
+        'upiAppName',
+        'verificationSource',
+        'clientCallbackStatus',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasRequiredFields(data, required) &&
+             hasOnlyAllowedFields(data, allowed) &&
+             data.type in ['expense', 'income'] &&
+             data.amount is number &&
+             data.amount > 0 &&
+             data.amount <= 100000 &&
+             isValidString(data, 'categoryId', 1, 80) &&
+             isValidString(data, 'merchantName', 1, 120) &&
+             isValidUpiId(data.upiId) &&
+             isValidOptionalNullableString(data, 'note', 300) &&
+             data.status in ['pending', 'successful', 'failed'] &&
+             isValidPaymentReference(data.paymentReference) &&
+             data.paymentReference == transactionId &&
+             isValidOptionalNullableString(data, 'upiAppName', 80) &&
+             isValidOptionalNullableString(data, 'verificationSource', 80) &&
+             isValidOptionalNullableString(data, 'clientCallbackStatus', 120) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp &&
+             data.updatedAt >= data.createdAt;
+    }
+
+    // Clients must never create or self-promote transactions to 'successful'.
+    function isClientAllowedStatus(status) {
+      return status in ['pending', 'failed'];
+    }
+
+    // Enforce safe client-side transaction state transitions:
+    // - Once settled as 'successful' (by trusted backend), clients cannot modify it.
+    // - 'pending' may stay 'pending' or transition to 'failed'.
+    // - 'failed' may only stay 'failed' (cannot revert to 'pending' or 'successful').
+    function isValidClientTransactionTransition() {
+      let prev = resource.data.status;
+      let next = request.resource.data.status;
+      return prev != 'successful' &&
+             isClientAllowedStatus(next) &&
+             ((prev == 'pending' && next in ['pending', 'failed']) ||
+              (prev == 'failed' && next == 'failed'));
+    }
+
+    function isValidIncome(data, incomeId) {
+      let required = ['title', 'amount', 'date', 'createdAt'];
+      let allowed = ['title', 'amount', 'note', 'date', 'createdAt'];
+      return incomeId.size() >= 1 &&
+             incomeId.size() <= 80 &&
+             hasRequiredFields(data, required) &&
+             hasOnlyAllowedFields(data, allowed) &&
+             isValidString(data, 'title', 1, 120) &&
+             data.amount is number &&
+             data.amount > 0 &&
+             data.amount <= 100000000 &&
+             isValidOptionalNullableString(data, 'note', 300) &&
+             data.date is timestamp &&
+             data.createdAt is timestamp;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /users/{userId} {
+      // PII (email) is strictly limited to the document owner.
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+                       isValidUserProfile(request.resource.data);
+      allow update: if isOwner(userId) &&
+                       isValidUserProfile(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['email', 'createdAt']);
+      allow delete: if false;
+
+      // -------------------------------------------------------------
+      // Expense Categories
+      // -------------------------------------------------------------
+      match /categories/{categoryId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidCategory(request.resource.data, categoryId);
+        allow update: if isOwner(userId) &&
+                         isValidCategory(request.resource.data, categoryId) &&
+                         areImmutableFieldsUnchanged(['isDefault', 'createdAt']);
+        allow delete: if isOwner(userId);
+      }
+
+      // -------------------------------------------------------------
+      // UPI Transactions (immutable financial history + settlement lock)
+      // -------------------------------------------------------------
+      match /transactions/{transactionId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidTransaction(request.resource.data, transactionId) &&
+                         isClientAllowedStatus(request.resource.data.status);
+        allow update: if isOwner(userId) &&
+                         isValidTransaction(request.resource.data, transactionId) &&
+                         isValidClientTransactionTransition() &&
+                         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                           'status',
+                           'verificationSource',
+                           'clientCallbackStatus',
+                           'updatedAt'
+                         ]) &&
+                         request.resource.data.updatedAt >= resource.data.updatedAt;
+        // Never allow clients to delete financial transaction records.
+        allow delete: if false;
+      }
+
+      // -------------------------------------------------------------
+      // Manual Income Records
+      // -------------------------------------------------------------
+      match /income/{incomeId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidIncome(request.resource.data, incomeId);
+        allow update: if isOwner(userId) &&
+                         isValidIncome(request.resource.data, incomeId) &&
+                         areImmutableFieldsUnchanged(['createdAt']);
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    // Default deny all other paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
